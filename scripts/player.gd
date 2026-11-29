@@ -99,6 +99,22 @@ const MUZZLE_SMOKE := preload("res://scripts/muzzle_smoke.gd")
 ## Idle speed with a weapon in hand (states/idle/idle_with_no_weapon.png, all frames in order).
 @export_range(0.5, 30.0, 0.5, "suffix:fps") var armed_idle_fps := 8.0
 
+@export_subgroup("Aiming")
+## With a weapon, pressing fire (shooting forward) while standing first raises the weapon to
+## the shoulder (states/aim/raise.png), then shoots. Running or holding fire raises it at once.
+## While raised he stands in states/aim/aim_idle.png and runs in states/aim/aim_run.png.
+@export var aim_pose_enabled := true
+## How long raising the weapon takes (s). The first shot waits for it.
+@export_range(0.05, 1.0, 0.01, "suffix:s") var raise_time := 0.05
+## How long lowering it takes (s): the raise played backwards.
+@export_range(0.05, 1.0, 0.01, "suffix:s") var lower_time := 0.06
+## Seconds without shooting before the weapon is lowered again.
+@export_range(0.2, 10.0, 0.1, "suffix:s") var aim_hold_time := 1.0
+## Aiming idle (breathing) speed; it plays forward and back.
+@export_range(0.5, 30.0, 0.5, "suffix:fps") var aim_idle_fps := 6.0
+## Aiming run legs: distance moved per frame of states/aim/aim_run.png.
+@export_range(0.5, 40.0, 0.5, "suffix:px") var aim_run_px_per_frame := 6.0
+
 @export_subgroup("Slide")
 ## Letting go of the direction keys while sprinting skids to a stop with
 ## states/sliding/feet_braking.png (frames 0-8) instead of stopping dead.
@@ -161,6 +177,18 @@ const GUN_SUFFIXES := ["-with-gun", "_with_gun"]
 ##   name / icon: how it shows in the inventory
 const WEAPON_ART := preload("res://scripts/weapon_art.gd")
 const ARMED_IDLE := preload("res://assets/sprites/hero/states/idle/idle_with_no_weapon.png")
+## Aiming sheets (empty hands); the weapon is put in the hands like ARMED_IDLE.
+## hand: rows (fraction of the cell) searched for the front hand: higher for the raised pose.
+## raise / idle: 64x64 cells. run: the legs of states/run/run.png with the upper body of
+## aim_idle on top (68x68, run.png's grid), so it uses the run sheet's feet offset.
+const AIM_SHEETS := {
+	"raise": {"tex": preload("res://assets/sprites/hero/states/aim/raise.png"), "hand": Vector2(0.38, 0.68)},
+	"idle": {"tex": preload("res://assets/sprites/hero/states/aim/aim_idle.png"), "hand": Vector2(0.3, 0.55)},
+	"run": {"tex": preload("res://assets/sprites/hero/states/aim/aim_run.png"), "hand": Vector2(0.3, 0.55), "run_grid": true},
+}
+## The aiming art stands 2 px further left in its cell than idle_with_no_weapon: line them up.
+const AIM_SHEET_SHIFT := Vector2(2, 0)
+enum Aim { LOWERED, RAISING, RAISED, LOWERING }
 const WEAPONS := {
 	"shotgun": {"art": "res://assets/sprites/weapons/shotgun.png", "length": 26, "grip": 0.62, "gun_sheets": true,
 		"name": "Shotgun", "icon": "res://assets/sprites/weapons/shotgun_pickup.png"},
@@ -200,7 +228,12 @@ var has_gun: bool:
 	get:
 		return weapon != ""
 var _armed_idle := {}   # weapon -> idle sheet Dictionary with that weapon in hand
+var _armed_aim := {}    # weapon -> {raise, idle, run} aiming sheets with that weapon in hand
 var _muzzle_forward := Vector2(22, -22)  # barrel tip for straight shots, relative to the feet
+var _aim_state := Aim.LOWERED
+var _aim_t := 0.0       # raise progress, 0 = lowered .. 1 = at the shoulder
+var _since_shot := 0.0  # seconds since the last shot (lowers the weapon after aim_hold_time)
+var _fire_held := false  # fire was held last physics frame (to spot a fresh press)
 var _gun_files := {}    # sheet name -> res:// path of its -with-gun.png
 var _gun_sheets := {}   # default texture -> gun sheet Dictionary ({} = no gun version)
 
@@ -266,6 +299,8 @@ func equip(id: String) -> void:
 		return
 	weapon = id
 	_muzzle_forward = _armed_idle_sheet().muzzle
+	_aim_state = Aim.LOWERED
+	_aim_t = 0.0
 	_idle_sheet = null  # restart idle with the new weapon
 	sprite.texture = null  # force _show to switch sheets
 	# Redraw now: from the inventory the game is paused, so there's no next frame to do it
@@ -282,6 +317,83 @@ func _armed_idle_sheet() -> Dictionary:
 		sheet.muzzle = Vector2(built.muzzle) + sheet.offset + Vector2(0, feet_sink)
 		_armed_idle[weapon] = sheet
 	return _armed_idle[weapon]
+
+
+## Aiming sheets (raise / idle / run) for the current weapon, built on first use.
+## The aiming muzzle (barrel tip at the shoulder) comes from the aiming idle.
+func _armed_aim_sheets() -> Dictionary:
+	if not _armed_aim.has(weapon):
+		var w: Dictionary = WEAPONS[weapon]
+		var held := WEAPON_ART.held_sprite(load(w.art).get_image(), w.length)
+		var sheets := {}
+		for key in AIM_SHEETS:
+			var src: Dictionary = AIM_SHEETS[key]
+			var built: Dictionary = WEAPON_ART.armed_sheet(src.tex.get_image(), held, w.grip, SHEET_COLUMNS, src.hand)
+			var sheet := _measure_sheet(ImageTexture.create_from_image(built.image))
+			if src.get("run_grid", false):
+				sheet.offset = RUN_SHEET.offset  # same grid and feet line as run.png
+			else:
+				sheet.offset += AIM_SHEET_SHIFT
+			sheet.muzzle = Vector2(built.muzzle) + sheet.offset + Vector2(0, feet_sink)
+			sheets[key] = sheet
+		_armed_aim[weapon] = sheets
+	return _armed_aim[weapon]
+
+
+## The aiming pose is only drawn standing or running on the ground (not sprinting, sneaking
+## or in the air: those keep their own sheets and shoot as before).
+func _can_aim_pose(gait: String) -> bool:
+	return aim_pose_enabled and has_gun and is_on_floor() and gait == "run" and _slide_timer <= 0.0
+
+
+## Raise / hold / lower the weapon and fire. Shooting forward from the lowered pose while
+## standing first plays the raise; anything else (running, already holding fire, aiming
+## up / diagonally, sprinting, jumping) shoots straight away as before.
+func _update_shooting(gait: String, delta: float) -> void:
+	_fire_cooldown -= delta
+	_since_shot += delta
+	var fire := has_gun and Input.is_action_pressed("shoot")
+	var fresh_press := fire and not _fire_held
+	_fire_held = fire
+	var forward := aim.y == 0.0
+	var moving := absf(get_real_velocity().x) > 1.0
+	if not _can_aim_pose(gait):
+		_aim_state = Aim.LOWERED
+		_aim_t = 0.0
+	elif fire and forward:
+		match _aim_state:
+			Aim.LOWERED, Aim.LOWERING:
+				if fresh_press and not moving:
+					_aim_state = Aim.RAISING  # (from wherever the lowering got to)
+				else:
+					_aim_state = Aim.RAISED
+					_aim_t = 1.0
+			Aim.RAISING:
+				if moving:
+					_aim_state = Aim.RAISED  # started running: no time for the animation
+					_aim_t = 1.0
+	if _aim_state == Aim.RAISING:
+		_aim_t = minf(_aim_t + delta / raise_time, 1.0)
+		if _aim_t >= 1.0:
+			_aim_state = Aim.RAISED
+	elif _aim_state == Aim.RAISED and not fire and _since_shot >= aim_hold_time:
+		_aim_state = Aim.LOWERING
+	elif _aim_state == Aim.LOWERING:
+		_aim_t = maxf(_aim_t - delta / lower_time, 0.0)
+		if _aim_t <= 0.0 or moving:
+			_aim_state = Aim.LOWERED
+			_aim_t = 0.0
+	if fire and _fire_cooldown <= 0.0 and (_aim_state == Aim.LOWERED or _aim_state == Aim.RAISED):
+		if forward and _aim_state == Aim.RAISED:
+			_set_forward_muzzle(_armed_aim_sheets().idle.muzzle)
+		_shoot()
+		_since_shot = 0.0
+		_fire_cooldown = vintorez_fire_interval if weapon == "vintorez" else fire_interval
+
+
+func _set_forward_muzzle(at: Vector2) -> void:
+	if aim.y == 0.0:
+		muzzle.position = Vector2(at.x * facing, at.y)
 
 
 func _physics_process(delta: float) -> void:
@@ -351,10 +463,7 @@ func _physics_process(delta: float) -> void:
 	dust.set_running(running, facing, gait == "sprint")
 
 	_update_aim(move_x, aim_y, prone)
-	_fire_cooldown -= delta
-	if has_gun and Input.is_action_pressed("shoot") and _fire_cooldown <= 0.0:
-		_shoot()
-		_fire_cooldown = vintorez_fire_interval if weapon == "vintorez" else fire_interval
+	_update_shooting(gait, delta)
 	_update_animation(gait, delta)
 
 
@@ -492,6 +601,11 @@ func _update_animation(gait: String, delta: float) -> void:
 			sheet = SNEAK_SHEET
 			px = sneak_px_per_frame
 			seq = sneak_sequence
+		if _aim_state == Aim.RAISED and gait == "run":
+			# Running with the weapon at the shoulder: the aiming run, all frames in order
+			sheet = _armed_aim_sheets().run
+			px = aim_run_px_per_frame
+			seq = []
 		var cycle_len: float = px * (sheet.frames if seq.is_empty() else seq.size())
 		_cycle_pos = fposmod(_cycle_pos + speed_x * delta / cycle_len, 1.0)
 		_idle_sheet = null
@@ -502,6 +616,21 @@ func _update_animation(gait: String, delta: float) -> void:
 	if _land_timer > 0.0 and not jump_land_frames.is_empty():
 		_idle_sheet = null
 		_show(JUMP_OFF_SHEET, _pick(jump_land_frames, 1.0 - _land_timer / landing_pose_time))
+		return
+
+	if _aim_state != Aim.LOWERED:
+		var aim_sheets := _armed_aim_sheets()
+		_idle_sheet = null
+		if _aim_state == Aim.RAISED:
+			# Holding the aim: breathing, played forward and back
+			var n: int = aim_sheets.idle.frames
+			var step := int(_idle_time * aim_idle_fps) % maxi(1, 2 * n - 2)
+			_idle_time += delta
+			_show(aim_sheets.idle, step if step < n else 2 * n - 2 - step)
+		else:
+			# Raising / lowering: the raise sheet at the current progress
+			var r: Dictionary = aim_sheets.raise
+			_show(r, roundi(_aim_t * (r.frames - 1)))
 		return
 
 	if gait == "walk":

@@ -18,8 +18,8 @@ signal lost
 
 @export var color := Color(0.55, 1.0, 0.55)
 ## Opacity at the lens and at the far end.
-@export_range(0.0, 1.0, 0.01) var alpha_near := 0.45
-@export_range(0.0, 1.0, 0.01) var alpha_far := 0.08
+@export_range(0.0, 1.0, 0.01) var alpha_near := 0.28
+@export_range(0.0, 1.0, 0.01) var alpha_far := 0.04
 ## Beam direction on the first / last frame (degrees: 0 = right, 90 = straight down).
 @export_range(0.0, 180.0, 1.0) var angle_first := 145.0
 @export_range(0.0, 180.0, 1.0) var angle_last := 40.0

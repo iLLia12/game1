@@ -133,7 +133,10 @@ static func _barrel_axis(src: Image, center: Vector2, axis: Vector2) -> Vector2:
 ## The front hand is found per frame as the right-most pixel of the hero at arm height, and is
 ## drawn again on top of the weapon so the gun sits in the hand instead of over it.
 ## Returns {image, muzzle} where muzzle is the muzzle tip in cell pixels (frame 0).
-static func armed_sheet(body: Image, weapon: Image, grip: float, columns := 5) -> Dictionary:
+## hand_band: the rows (fractions of the cell height) searched for the front hand; raise it
+## for poses with the hands up (e.g. aiming at shoulder height).
+static func armed_sheet(body: Image, weapon: Image, grip: float, columns := 5,
+		hand_band := Vector2(0.38, 0.68)) -> Dictionary:
 	body = body.duplicate()
 	body.convert(Image.FORMAT_RGBA8)
 	var out := body.duplicate()
@@ -146,7 +149,7 @@ static func armed_sheet(body: Image, weapon: Image, grip: float, columns := 5) -
 		var frame := body.get_region(Rect2i(o, Vector2i(cell, cell)))
 		if frame.get_used_rect().size == Vector2i.ZERO:
 			continue
-		var tip := _front_tip(frame)  # outer edge of the front hand
+		var tip := _front_tip(frame, hand_band)  # outer edge of the front hand
 		var hand := tip + Vector2i(-3, 1)  # middle of the fist
 		var at := hand - grip_px
 		out.blend_rect(weapon, Rect2i(Vector2i.ZERO, weapon.get_size()), o + at)
@@ -164,12 +167,12 @@ static func armed_sheet(body: Image, weapon: Image, grip: float, columns := 5) -
 	return {"image": out, "muzzle": muzzle}
 
 
-## Right-most opaque pixel in the arm band of a frame (38%..68% of the cell height, below the
-## mask's filter and above the coat hem).
-static func _front_tip(frame: Image) -> Vector2i:
+## Right-most opaque pixel in the arm band of a frame (by default 38%..68% of the cell
+## height, below the mask's filter and above the coat hem).
+static func _front_tip(frame: Image, band := Vector2(0.38, 0.68)) -> Vector2i:
 	var best := Vector2i(-1, -1)
 	var cell := frame.get_height()
-	for y in range(int(cell * 0.38), int(cell * 0.68)):
+	for y in range(int(cell * band.x), int(cell * band.y)):
 		for x in range(frame.get_width() - 1, -1, -1):
 			if frame.get_pixel(x, y).a8 > SOLID:
 				if x > best.x:
